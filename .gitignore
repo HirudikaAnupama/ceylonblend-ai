@@ -1,0 +1,59 @@
+# Repo-wide rules. Project-specific rules also live in source/.gitignore.
+
+# Secrets / environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Raw auction report PDFs (large), including year subfolders
+source/data/[Rr]aw/**/*.pdf
+
+# Trained models / ML run output
+*.pkl
+*.joblib
+catboost_info/
+mlruns/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# Claude Code personal settings
+.claude/settings.local.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs / temp files
+*.log
+*.tmp
+*.temp
+
+# Project folders kept out of git
+source/
+data/reports/

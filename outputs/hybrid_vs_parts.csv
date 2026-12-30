@@ -1,0 +1,4 @@
+,mean,std,min
+Hybrid GA,144.87,1.24,143.85
+Hill climbing only,145.46,1.05,143.62
+GA only,151.65,1.55,149.55
