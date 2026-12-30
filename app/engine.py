@@ -132,6 +132,7 @@ class Planner:
         self.lot, self.cap = TEAS.lot_kg.values, TEAS.max_lots.values
         high, low = (TEAS.origin == "high").values, (TEAS.origin == "low").values
         self.origin = np.array([high, high, low]).T
+        self.pick, self.rng = random.Random(1), np.random.RandomState(1)     # random numbers of this planner only
         self.budget = self.order.sum() * forecast.mean() * 1.05
         self.LOW = np.r_[np.zeros(240), np.full(20, 0.90)]                             # lowest gene values
         self.UP = np.r_[np.repeat(self.cap, 12), np.full(20, 1.30)].astype(float)     # highest gene values
@@ -192,42 +193,42 @@ class Planner:
         """Mostly zeros: add random lots until each blend is near its order."""
         lots = np.zeros((20, 4, 3))
         for b in range(3):
-            some = np.random.choice(20, np.random.randint(5, 12), replace=False)
+            some = self.rng.choice(20, self.rng.randint(5, 12), replace=False)
             kg = 0
             while kg < self.order[b]:
-                t, w = np.random.choice(some), np.random.randint(4)
+                t, w = self.rng.choice(some), self.rng.randint(4)
                 lots[t, w, b] += 1
                 kg += self.lot[t]
-        return np.clip(np.r_[lots.ravel(), np.random.uniform(0.9, 1.3, 20)], self.LOW, self.UP)
+        return np.clip(np.r_[lots.ravel(), self.rng.uniform(0.9, 1.3, 20)], self.LOW, self.UP)
 
     def crossover(self, a, b):
         """Uniform crossover: each gene has a 50% chance to swap."""
-        m = np.random.random(260) < 0.5
+        m = self.rng.random(260) < 0.5
         a[m], b[m] = b[m].copy(), a[m].copy()
 
     def move(self, x):
         """Shift one or more lots to another tea or week, or change a bid limit."""
         lot = self.lot
-        if np.random.random() < 0.12:
-            x[240 + np.random.randint(20)] += np.random.normal(0, 0.06)
+        if self.rng.random() < 0.12:
+            x[240 + self.rng.randint(20)] += self.rng.normal(0, 0.06)
         on = np.flatnonzero(x[:240] >= 0.5)
         if len(on):
-            i = np.random.choice(on)
+            i = self.rng.choice(on)
             t, w, b = np.unravel_index(i, (20, 4, 3))
-            k = np.random.randint(1, int(round(x[i])) + 1)
-            t2 = t if np.random.random() < 0.3 else np.random.randint(20)
+            k = self.rng.randint(1, int(round(x[i])) + 1)
+            t2 = t if self.rng.random() < 0.3 else self.rng.randint(20)
             x[i] -= k
-            x[np.ravel_multi_index((t2, np.random.randint(4), b), (20, 4, 3))] += max(1, round(k * lot[t] / lot[t2]))
-        if np.random.random() < 0.15:
-            x[np.random.randint(240)] += np.random.choice([-1, 1])
+            x[np.ravel_multi_index((t2, self.rng.randint(4), b), (20, 4, 3))] += max(1, round(k * lot[t] / lot[t2]))
+        if self.rng.random() < 0.15:
+            x[self.rng.randint(240)] += self.rng.choice([-1, 1])
         x[:] = np.clip(x, self.LOW, self.UP)
 
     def mutate(self, x):
         """Small random changes, so the GA can find new plans."""
-        m = np.random.random(260) < 3 / 260
-        x[m] += np.random.normal(0, 1, m.sum()) * np.where(np.flatnonzero(m) < 240, 1.2, 0.05)
+        m = self.rng.random(260) < 3 / 260
+        x[m] += self.rng.normal(0, 1, m.sum()) * np.where(np.flatnonzero(m) < 240, 1.2, 0.05)
         x[:] = np.clip(x, self.LOW, self.UP)
-        if np.random.random() < 0.7:
+        if self.rng.random() < 0.7:
             self.move(x)
 
     def hill_climb(self, x, tries):
@@ -235,35 +236,64 @@ class Planner:
         x = x.copy(); x[:240] = np.rint(x[:240]); f = self.fitness(x)
         for _ in range(tries):
             y = x.copy()
-            for _ in range(np.random.randint(1, 4)):
+            for _ in range(self.rng.randint(1, 4)):
                 self.move(y)
             fy = self.fitness(y)
             if fy < f:
                 x, f = y, fy
         return x, f
 
+    def tournament(self, pop, count):
+        """Take 3 random plans, keep the best one, and repeat."""
+        return [min((self.pick.choice(pop) for _ in range(3)), key=lambda x: x.fitness.values[0]) for _ in range(count)]
+
+    def report(self, generation, pop, gain):
+        """What the live view shows for one generation (million LKR)."""
+        best = min(pop, key=lambda x: x.fitness.values[0])
+        lots, limits = self.decode(np.array(best))
+        cost = self.auction_cost(lots, limits, self.futures)
+        mean, risk, fit = cost.mean(), self.risk * cost.std(), best.fitness.values[0]
+        return {"Generation": generation, "Best plan": fit / 1e6,
+                "Average of 60 plans": np.mean([x.fitness.values[0] for x in pop]) / 1e6,
+                "Average cost": mean / 1e6, "Risk": risk / 1e6, "Penalties": max(0.0, fit - mean - risk) / 1e6,
+                "Hill climbing gain": gain / 1e6}
+
     # ---- the hybrid GA ----
-    def run_ga(self, seed=1, pop_size=60, generations=200, on_step=None):
-        """Returns the best plan, its fitness and the best fitness of every generation."""
-        random.seed(seed); np.random.seed(seed)
+    def run_ga(self, seed=1, pop_size=60, generations=200, on_stage=None, on_generation=None):
+        """Returns the best plan, its fitness and the best fitness of every generation.
+
+        on_stage(generation, step) is called before each step, and on_generation(info) after each
+        generation. The app uses them for the live view. They do not change the calculation."""
+        stage = on_stage or (lambda g, step: None)
+        stage(0, 0)
+        self.pick, self.rng = random.Random(seed), np.random.RandomState(seed)   # own random numbers for this run
         pop = [creator.Plan(self.random_plan()) for _ in range(pop_size)]
         for x in pop: x.fitness.values = (self.fitness(x),)
         history = []
+        if on_generation: on_generation(self.report(0, pop, 0.0))
         for g in range(generations):
-            parents = tools.selTournament(pop, pop_size - 2, tournsize=3)         # 1. selection
+            stage(g + 1, 1)
+            parents = self.tournament(pop, pop_size - 2)         # 1. selection
             kids = [creator.Plan(np.array(x)) for x in parents]
+            stage(g + 1, 2)
             for a, b in zip(kids[::2], kids[1::2]):                               # 2. crossover
-                if random.random() < 0.8: self.crossover(a, b)
+                if self.pick.random() < 0.8: self.crossover(a, b)
+            stage(g + 1, 3)
             for k in kids:                                                        # 3. mutation
-                if random.random() < 0.9: self.mutate(k)
+                if self.pick.random() < 0.9: self.mutate(k)
                 k.fitness.values = (self.fitness(k),)
+            stage(g + 1, 4)
             pop = tools.selBest(pop, 2) + kids                                    # 4. elitism
+            gain = 0.0
             if g % 10 == 9:                                                       # 5. hill climbing
+                stage(g + 1, 5)
                 i = int(np.argmin([x.fitness.values[0] for x in pop]))
+                before = pop[i].fitness.values[0]
                 better, f = self.hill_climb(np.array(pop[i]), 1500)
                 pop[i] = creator.Plan(better); pop[i].fitness.values = (f,)
+                gain = before - f
             history.append(min(x.fitness.values[0] for x in pop))
-            if on_step: on_step(g + 1, history[-1])                               # moves the progress bar
+            if on_generation: on_generation(self.report(g + 1, pop, gain))
         best = tools.selBest(pop, 1)[0]
         return np.array(best), best.fitness.values[0], history
 

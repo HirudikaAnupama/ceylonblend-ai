@@ -2,6 +2,8 @@
 CeylonBlend AI - the screens of the app.
 Start it with:  streamlit run app.py
 """
+import time
+
 import altair as alt
 import numpy as np
 import pandas as pd
@@ -22,6 +24,55 @@ def prepare():
             "futures": e.make_futures(forecast, errors, 200, 42),            # used by the GA
             "new_futures": e.make_futures(forecast, errors, 5000, 7),        # used only for testing
             "actual": table.loc[57:60, e.TEAS.tea].values.T}                 # hidden real prices
+
+
+STEPS = [("Start", "make 60 random plans"), ("Selection", "take 3 plans, keep the best"),
+         ("Crossover", "mix two plans"), ("Mutation", "small random changes"),
+         ("Elitism", "the best 2 plans survive"), ("Hill climbing", "every 10 generations: 1,500 small tries")]
+
+
+def steps_view(active):
+    """The six GA steps as boxes. The step that is running now is green."""
+    boxes = ""
+    for i, (title, text) in enumerate(STEPS):
+        on = i == active
+        boxes += (f"<div style='flex:1;min-width:130px;padding:10px 12px;border-radius:8px;"
+                  f"border:1px solid {GREEN if on else '#D5DED9'};background:{GREEN if on else '#F1F6F3'};"
+                  f"color:{'#FFFFFF' if on else '#1C2B25'}'><b>{i}. {title}</b><br>"
+                  f"<span style='font-size:13px'>{text}</span></div>")
+    return f"<div style='display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px'>{boxes}</div>"
+
+
+def progress_chart(log):
+    """Best plan and average plan in every generation."""
+    data = pd.DataFrame(log)[["Generation", "Best plan", "Average of 60 plans"]].melt(
+        "Generation", var_name="Line", value_name="Fitness")
+    return alt.Chart(data).mark_line(strokeWidth=2.5).encode(
+        x=alt.X("Generation:Q", scale=alt.Scale(domain=[0, 200])),
+        y=alt.Y("Fitness:Q", title="Fitness (million LKR, log scale)", scale=alt.Scale(type="log", domain=[100, 5000], clamp=True),
+                axis=alt.Axis(values=[100, 200, 500, 1000, 2000, 5000])),
+        color=alt.Color("Line:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=["Best plan", "Average of 60 plans"], range=[GREEN, ORANGE])),
+        tooltip=["Generation", "Line", alt.Tooltip("Fitness:Q", format=".2f")]).properties(height=300)
+
+
+def parts_text(x):
+    """The three parts of the fitness of the best plan."""
+    return (f"**Best plan now:** cost {x['Average cost']:.2f} + risk {x['Risk']:.2f} + penalties {x['Penalties']:.2f} "
+            f"= **fitness {x['Best plan']:.2f} million LKR** (lower is better)")
+
+
+def key_moments(log):
+    """The important moments of the run, as a table."""
+    rows = [[0, "60 random plans are ready", log[0]["Best plan"], log[0]["Penalties"]]]
+    ruled = log[0]["Penalties"] < 0.005
+    for x in log[1:]:
+        text = []
+        if x["Hill climbing gain"] >= 0.05: text.append(f"hill climbing improved the best plan by {x['Hill climbing gain']:.2f}")
+        if not ruled and x["Penalties"] < 0.005: text.append("the best plan now keeps every rule"); ruled = True
+        if text: rows.append([x["Generation"], " and ".join(text).capitalize(), x["Best plan"], x["Penalties"]])
+    if log[-1]["Generation"] == 200: rows.append([200, "Finished", log[-1]["Best plan"], log[-1]["Penalties"]])
+    return pd.DataFrame(rows, columns=["Generation", "What happened", "Best fitness", "Penalties"]).round(2)
 
 
 d = prepare()
@@ -69,21 +120,38 @@ with tab_plan:
              c.number_input("Economy (kg)", 30000, 75000, 60000, 1000))
     risk = f.slider("Risk weight", 0.0, 3.0, 1.0, 0.5, help="0 = only look for a low cost. 3 = be very careful.")
 
-    if st.button("Run the genetic algorithm", type="primary"):
+    slow = st.toggle("Slow start (shows every step of the first 5 generations)", value=True)
+    clicked = st.button("Run the genetic algorithm", type="primary")
+    if clicked:
         planner = e.Planner(order, risk, d["forecast"], d["futures"], d["quality"])
-        bar = st.progress(0.0, "Starting with 60 random plans...")
+        live = st.container(border=True)                        # everything here changes while the GA runs
+        live.write("**The genetic algorithm is working. Please do not change anything until it finishes.**")
+        steps, bar, parts, chart = live.empty(), live.empty(), live.empty(), live.empty()
+        log = []
 
-        def on_step(g, best):
-            if g % 5 == 0:
-                bar.progress(g / 200, f"Generation {g} of 200 | best fitness {best / 1e6:.2f} million LKR")
+        def on_stage(g, step):
+            """Called before each GA step."""
+            if (slow and g <= 5) or step == 5:
+                steps.markdown(steps_view(step), unsafe_allow_html=True)
+                time.sleep(0.6 if slow and g <= 10 else 0.1)
 
-        best, fit, history = planner.run_ga(seed=1, on_step=on_step)
-        bar.empty()
-        st.session_state.run = {"planner": planner, "best": best, "fit": fit, "history": history,
-                                "order": order, "risk": risk}
+        def on_generation(x):
+            """Called after each generation."""
+            log.append(x)
+            g = x["Generation"]
+            if g <= 5 or g % 2 == 0:
+                bar.progress(g / 200, f"Generation {g} of 200")
+                parts.markdown(parts_text(x))
+                chart.altair_chart(progress_chart(log), key=f"live{g}")
+            if not (slow and g < 5) and g % 10 == 0:
+                steps.markdown(steps_view(None), unsafe_allow_html=True)
+
+        best, fit, history = planner.run_ga(seed=1, on_stage=on_stage, on_generation=on_generation)
+        st.session_state.run = {"planner": planner, "best": best, "fit": fit, "log": log, "order": order, "risk": risk}
+        st.rerun()                                              # clear the live view and show the result
 
     if "run" not in st.session_state:
-        st.info("Set your orders, then click the button. It takes about 10 to 30 seconds.")
+        st.info("Set your orders, then click the button. It takes about 20 to 60 seconds, and you can watch every step.")
     else:
         r = st.session_state.run
         planner, best = r["planner"], r["best"]
@@ -115,14 +183,13 @@ with tab_plan:
             st.write("**Order and quality of each blend**")
             st.dataframe(planner.blend_table(best), hide_index=True)
             st.write("**How the GA improved the plan**")
-            h = pd.DataFrame({"Generation": range(1, 201), "Best fitness": np.array(r["history"]) / 1e6})
-            st.altair_chart(alt.Chart(h).mark_line(color=GREEN, strokeWidth=2.5).encode(
-                x=alt.X("Generation:Q"),
-                y=alt.Y("Best fitness:Q", title="Best fitness (million LKR)", scale=alt.Scale(zero=False)),
-                tooltip=["Generation", alt.Tooltip("Best fitness:Q", format=".2f")]), height=260)
+            st.altair_chart(progress_chart(r["log"]))
         with b:
             st.write("**Blend recipes: share of each tea (%)**")
             st.dataframe(planner.recipe_table(best), height=480)
+
+        st.write("**Key moments of the run** (million LKR)")
+        st.dataframe(key_moments(r["log"]), hide_index=True)
 
 # ----------------------------------------------------------- SCREEN 3: COMPARE
 with tab_compare:
